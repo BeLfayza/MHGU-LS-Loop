@@ -327,7 +327,7 @@ static bool plib_row(void *ctx, u32 language, u32 index, PurpleLibOptionRow *out
         return true;
     case 4:
         out->name = "Valor Always Fade Slash";
-        out->help = "Valor style: allow Fade Slash (X+A) before Valor State.";
+        out->help = "Valor style: Allow Fade Slash (X+A) before Valor State.";
         out->labels = k_off_on;
         out->label_count = 2;
         return true;
