@@ -6,11 +6,7 @@ A Forge plugin for **Monster Hunter Generations Ultimate 1.4.0** (Switch / Ryuji
 
 ## Features
 
-- Triangle loop works from sheathed too: the first tap is the normal draw slash, then the loop continues.
-- Circle loop forces Thrust at the Rising Slash next-action window, the same timing Guild style uses for Rising Slash > Overhead Slash (MHGU itself refuses A after Rising Slash).
-- Loop only runs for the local Long Sword hunter on the field; menus are untouched.
-- Optional drawn controls: while the sword is out, R sheathes (Y) and ZR does Spirit (R). Sheathed controls are unchanged.
-- Optional Valor Spirit Roundslash: Valor style can finish Spirit Slash III with Spirit Roundslash even before Valor state, using the same timing as Guild style's Spirit Slash III > Roundslash.
+Look below dawg, i'm not explaining twice.
 
 ## Settings (Purple-lib, optional)
 
