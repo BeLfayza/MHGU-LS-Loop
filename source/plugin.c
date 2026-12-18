@@ -127,6 +127,7 @@ enum {
     PAD_TRANSLATE = 0x3de4b0,   // u32 translate(view, raw_held) -> mapped held
     PAD_GLOBAL_GOT = 0x183cbfc, // pointer to the global pad object pointer
     PAD_GAMEPLAY_VIEW = 0x6b98, // the gameplay pad view lives at pad + this
+    PAD_RAW_READ = 0xbac204,    // u32 raw_read(a0, a1, a2, u32 *state): builds raw held/pressed (state[0] held word)
     GAME_CONTROL = 0x188ca48,   // game control object
     AREA_TYPE = 0x4c,           // 0xff = in the field / quest
     LOCAL_SLOT = 0x30,          // local player slot
@@ -145,11 +146,13 @@ enum {
 // Raw pad bits before the game derives pressed/held/released.
 enum {
     BTN_R = 0x200,
+    BTN_ZR = 0x800,
     BTN_X = 0x1000,
     BTN_A = 0x2000,
+    BTN_Y = 0x8000,
 };
 
-enum { ACT_ST_WEAPON = 0x10, ACT_THRUST = 4, ACT_RISING = 7 };
+enum { ACT_ST_WEAPON = 0x10, ACT_THRUST = 4, ACT_RISING = 7, ACT_SPIRIT_III = 26, ACT_ROUNDSLASH = 30 };
 enum { LOG_INFO = 1, LOG_WARN = 2, LOG_ERROR = 3 };
 enum { LOOP_NONE = 0, LOOP_X = 1, LOOP_A = 2 };
 enum { LONG_SWORD = 7 };
@@ -162,16 +165,19 @@ static u32 g_text;
 static void *g_orig_pad;
 static bool g_hooked;
 
-// Settings. Only the two loop toggles are user-facing (Purple-lib's Mod Options page); timing is fixed here.
+// Settings. The four toggles are user-facing (Purple-lib's Mod Options page); timing is fixed here.
 // Starting the Triangle loop from sheathed is always on.
 static struct {
-    bool triangle;    // X loop: Overhead > Thrust > Rising (also from the sheathed draw slash)
-    bool circle;      // A loop: Thrust > Rising (Thrust forced after Rising)
-    int hold;         // frames each emitted button is held
-    int gap;          // minimum frames between two emitted presses
-    int grace;        // frames without a tap before the loop resets
-    int force_ms;     // circle loop: seconds x10 (120 = 1.2 s) of Rising Slash before forcing Thrust
-} g_cfg = { true, true, 2, 2, 12, 120 };
+    bool triangle;       // X loop: Overhead > Thrust > Rising (also from the sheathed draw slash)
+    bool circle;         // A loop: Thrust > Rising (Thrust forced after Rising)
+    bool remap_drawn;    // optional (default off): while drawn, R = sheathe (Y), ZR = spirit (R)
+    bool valor_finisher; // optional (default off): Spirit Roundslash after Spirit Slash III before Valor state
+    bool valor_fade;     // optional (default off): Valor style allows Fade Slash (X+A) before Valor state
+    int hold;            // frames each emitted button is held
+    int gap;             // minimum frames between two emitted presses
+    int grace;           // frames without a tap before the loop resets
+    int force_ms;        // circle loop: seconds x10 (120 = 1.2 s) of Rising Slash before forcing Thrust
+} g_cfg = { true, true, false, false, false, 2, 2, 12, 120 };
 
 // Settings file in the save data root: loaded once at start, written when Purple-lib's page closes after a change.
 #define SETTINGS_FILE "ls_loop.ini"
@@ -205,6 +211,9 @@ static void settings_parse(const char *s, const char *end)
             int n = parse_int(v, eol);
             if (key_is(s, "triangle_loop", klen)) g_cfg.triangle = n != 0;
             else if (key_is(s, "circle_loop", klen)) g_cfg.circle = n != 0;
+            else if (key_is(s, "drawn_controls", klen)) g_cfg.remap_drawn = n != 0;
+            else if (key_is(s, "valor_finisher", klen)) g_cfg.valor_finisher = n != 0;
+            else if (key_is(s, "valor_fade", klen)) g_cfg.valor_fade = n != 0;
         }
         s = eol;
         while (s < end && (*s == '\n' || *s == '\r')) s++;
@@ -261,6 +270,9 @@ static void settings_write(void)
     path[n] = 0;
     q = put_line(q, "triangle_loop", g_cfg.triangle);
     q = put_line(q, "circle_loop", g_cfg.circle);
+    q = put_line(q, "drawn_controls", g_cfg.remap_drawn);
+    q = put_line(q, "valor_finisher", g_cfg.valor_finisher);
+    q = put_line(q, "valor_fade", g_cfg.valor_fade);
     u32 len = (u32)(q - buf);
     bool ok = false;
     FsFile f;
@@ -282,7 +294,7 @@ static const char *const k_off_on[] = { "Off", "On" };
 static const char *plib_title(void *ctx, u32 language)
 {
     (void)ctx; (void)language;
-    return "LS Loop";
+    return "Long Sword Loop";
 }
 
 static bool plib_row(void *ctx, u32 language, u32 index, PurpleLibOptionRow *out)
@@ -290,14 +302,32 @@ static bool plib_row(void *ctx, u32 language, u32 index, PurpleLibOptionRow *out
     (void)ctx; (void)language;
     switch (index) {
     case 0:
-        out->name = "Triangle loop (X)";
-        out->help = "Tap X: Overhead Slash > Thrust > Rising Slash, also from sheathed (draw slash).";
+        out->name = "X Attack loop";
+        out->help = "Tap X: Overhead Slash > Thrust > Rising Slash.";
         out->labels = k_off_on;
         out->label_count = 2;
         return true;
     case 1:
-        out->name = "Circle loop (A)";
-        out->help = "Tap A: Thrust > Rising Slash > Thrust (Thrust forced 1.2 s into Rising Slash).";
+        out->name = "A Attack loop";
+        out->help = "Tap A: Thrust > Rising Slash > Thrust.";
+        out->labels = k_off_on;
+        out->label_count = 2;
+        return true;
+    case 2:
+        out->name = "Drawn controls (For Controller)";
+        out->help = "While drawn: R sheathes (Y), ZR does Spirit (R). Sheathed controls are unchanged.";
+        out->labels = k_off_on;
+        out->label_count = 2;
+        return true;
+    case 3:
+        out->name = "Valor Spirit Roundslash";
+        out->help = "Valor style: Unlock Spirit Roundslash after Spirit Slash III.";
+        out->labels = k_off_on;
+        out->label_count = 2;
+        return true;
+    case 4:
+        out->name = "Valor Always Fade Slash";
+        out->help = "Valor style: allow Fade Slash (X+A) before Valor State.";
         out->labels = k_off_on;
         out->label_count = 2;
         return true;
@@ -309,16 +339,27 @@ static bool plib_row(void *ctx, u32 language, u32 index, PurpleLibOptionRow *out
 static u32 plib_get(void *ctx, u32 index)
 {
     (void)ctx;
-    if (index == 0) return g_cfg.triangle ? 1u : 0u;
-    if (index == 1) return g_cfg.circle ? 1u : 0u;
-    return 0;
+    switch (index) {
+    case 0: return g_cfg.triangle ? 1u : 0u;
+    case 1: return g_cfg.circle ? 1u : 0u;
+    case 2: return g_cfg.remap_drawn ? 1u : 0u;
+    case 3: return g_cfg.valor_finisher ? 1u : 0u;
+    case 4: return g_cfg.valor_fade ? 1u : 0u;
+    default: return 0;
+    }
 }
 
 static void plib_set(void *ctx, u32 index, u32 value)
 {
     (void)ctx;
-    if (index == 0) g_cfg.triangle = value != 0;
-    else if (index == 1) g_cfg.circle = value != 0;
+    switch (index) {
+    case 0: g_cfg.triangle = value != 0; break;
+    case 1: g_cfg.circle = value != 0; break;
+    case 2: g_cfg.remap_drawn = value != 0; break;
+    case 3: g_cfg.valor_finisher = value != 0; break;
+    case 4: g_cfg.valor_fade = value != 0; break;
+    default: break;
+    }
     // The pad hook checks the toggles every frame: a disabled loop stops at once and hidden input passes through.
 }
 
@@ -332,7 +373,7 @@ static const PurpleLibOptions k_plib_options = {
     52,                 // size
     0,                  // context
     plib_title,         // title
-    2,                  // row_count
+    5,                  // row_count
     plib_row,           // row
     plib_get,           // get
     plib_set,           // set
@@ -370,14 +411,29 @@ static bool g_block_r;      // sprint R held at the sheathed draw: swallowed unt
 static u32 g_a_x_tick;      // last tick the circle loop emitted X (Rising Slash)
 
 // Forced Thrust (circle loop): after Rising Slash MHGU does not accept A for Thrust, so the action is started
-// directly through the player's "do" function once Rising Slash has been running for the configured time
-// (default 1.2 s), measured in real frame time (forge_onUpdate dt), so it works at any frame rate.
+// directly through the player's "do" function once Rising Slash reaches its next-action frame (LMT window).
 static bool g_force_pending;
 static bool g_force_seen_rising; // Rising Slash action was observed while the Thrust was pending
 static u32 g_force_player;
-static u32 g_force_arm_tick;
-static float g_rising_time;      // seconds Rising Slash has been observed running while pending
-static float g_pending_time;     // seconds since the forced Thrust was queued (timeout for "Rising never starts")
+static float g_pending_time;
+static bool g_valor_pending;
+static bool g_valor_seen_iii;
+static u32 g_valor_player;
+static float g_valor_time;
+
+// Valor always Fade Slash (optional, default off): Valor style blocks Fade Slash (X+A) until Valor state. When X+A is
+// pressed while drawn, wait a couple of frames: if the game already started a Fade Slash (action 8 back / 28 / 29 side
+// / 40 / 41), do nothing; if nothing happened (Valor pre-state), start the back Fade Slash (action 8) through "do".
+static bool g_fade_pending;
+static u32 g_fade_player;
+static u32 g_fade_arm_tick;
+static bool g_fade_prev_chord;
+
+// Frame thresholds taken from the game's LMT clips for the Long Sword (same data the World/Rise style LS mod uses:
+// gu_clip 107 = Rising Slash, length 137 frames, next-action window flag 0x300 opens at frame 100; clip 108 =
+// Spirit Slash III, length 201, 0x300 opens at frame 160). At that point Guild style accepts the next input (X
+// into Overhead Slash, R into Spirit Roundslash), so the plugin starts the forced action at the same moment.
+enum { FRAME_RISING_CHAIN = 42, FRAME_SPIRIT_III_CHAIN = 110 };
 
 // Triangle loop pattern as button bits: X (Overhead) A (Thrust) X (Rising) | X (Overhead) ...
 static const u32 k_pattern_x[] = { BTN_X, BTN_A, BTN_X };
@@ -410,14 +466,24 @@ static bool hunter_drawn(u32 hunter)
     return hunter && byte(hunter + HUNTER_DRAWN) != 0;
 }
 
+static u32 hunter_action(u32 hunter)
+{
+    return half(hunter + HUNTER_ACTION_STATE) == ACT_ST_WEAPON ? half(hunter + HUNTER_ACTION_NO) : 0;
+}
+
 static bool hunter_is_rising(u32 hunter)
 {
-    return half(hunter + HUNTER_ACTION_STATE) == ACT_ST_WEAPON && half(hunter + HUNTER_ACTION_NO) == ACT_RISING;
+    return hunter_action(hunter) == ACT_RISING;
 }
 
 static bool hunter_is_thrust(u32 hunter)
 {
-    return half(hunter + HUNTER_ACTION_STATE) == ACT_ST_WEAPON && half(hunter + HUNTER_ACTION_NO) == ACT_THRUST;
+    return hunter_action(hunter) == ACT_THRUST;
+}
+
+static float hunter_anim_frame(u32 hunter)
+{
+    return *(const volatile float *)(hunter + HUNTER_ANIM_FRAME);
 }
 
 static void stop_loop(const char *why)
@@ -431,8 +497,9 @@ static void stop_loop(const char *why)
     g_armed_draw = false;
     g_force_pending = false;
     g_force_seen_rising = false;
-    g_rising_time = 0.0f;
-    g_pending_time = 0.0f;
+    g_valor_pending = false;
+    g_valor_seen_iii = false;
+    g_fade_pending = false;
 }
 
 // Swallow the sprint R that was held when the sheathed draw started, only until the player releases it.
@@ -460,53 +527,127 @@ static void arm_force_thrust(u32 hunter)
     if (g_force_pending) return;
     g_force_pending = true;
     g_force_player = hunter;
-    g_force_arm_tick = g_tick;
-    g_force_seen_rising = false;
-    g_rising_time = 0.0f;
+    g_force_seen_rising = hunter_is_rising(hunter);
     g_pending_time = 0.0f;
-    forge_log(LOG_INFO, "[ls-loop] force Thrust armed (after Rising Slash has run its time)");
+    forge_log(LOG_INFO, "[ls-loop] force Thrust armed");
 }
 
-// Called from forge_onUpdate every frame with the frame time: while Rising Slash is playing accumulate its time; once
-// it has run `force_ms` tenths of a second (default 1.2 s), start Thrust directly on the player through "do".
+// Called from forge_onUpdate every frame: once Rising Slash reaches its next-action window (the same frame Guild
+// style lets X chain into Overhead Slash, LMT clip 107 frame 100), start Thrust directly on the player through "do".
 static void service_force_thrust(float dt)
 {
-    if (!g_force_pending) return;
     if (dt < 0.0f) dt = 0.0f;
     if (dt > 0.25f) dt = 0.25f;
-    const float need = (float)g_cfg.force_ms / 10.0f;
-
+    if (!g_force_pending) return;
     const u32 hunter = local_hunter();
     if (!hunter || hunter != g_force_player || !is_long_sword(hunter) || !hunter_drawn(hunter)) {
         g_force_pending = false;
+        g_force_seen_rising = false;
         forge_log(LOG_INFO, "[ls-loop] force Thrust cancelled (hunter left / not LS drawn)");
         return;
     }
-    if (hunter_is_rising(hunter) && !g_force_seen_rising) {
-        // Rising Slash just started: its force timer starts now.
+    const u32 act = hunter_action(hunter);
+    if (act == ACT_RISING) {
         g_force_seen_rising = true;
-        forge_log(LOG_INFO, "[ls-loop] Rising Slash started, forcing Thrust after %d ms", g_cfg.force_ms * 100);
-    }
-    if (!g_force_seen_rising) {
-        // The Rising Slash action has not shown up yet (X was just emitted or the tap came early): wait for it.
-        g_pending_time += dt;
-        if (g_pending_time > 1.0f) {
+        const float frame = hunter_anim_frame(hunter);
+        if (frame >= (float)FRAME_RISING_CHAIN) {
+            PlayerDoAction do_action = (PlayerDoAction)(g_text + DO_ACTION);
+            do_action(hunter, ACT_ST_WEAPON, ACT_THRUST, 0);
             g_force_pending = false;
-            forge_log(LOG_INFO, "[ls-loop] force Thrust cancelled (Rising Slash never started)");
+            g_force_seen_rising = false;
+            forge_log(LOG_INFO, "[ls-loop] forced Thrust after Rising (frame %u/137)", (u32)frame);
         }
         return;
     }
-    // Time since Rising Slash started (keeps counting even if the short Rising action already ended).
-    g_rising_time += dt;
-    if (g_rising_time >= need) {
-        const u32 act = half(hunter + HUNTER_ACTION_NO);
+    if (g_force_seen_rising && act != ACT_RISING) {
+        // Rising Slash already ended (the window was missed): start Thrust now instead of dropping the loop.
         PlayerDoAction do_action = (PlayerDoAction)(g_text + DO_ACTION);
         do_action(hunter, ACT_ST_WEAPON, ACT_THRUST, 0);
         g_force_pending = false;
         g_force_seen_rising = false;
-        g_rising_time = 0.0f;
-        forge_log(LOG_INFO, "[ls-loop] forced Thrust after Rising (previous action %u)", act);
+        forge_log(LOG_INFO, "[ls-loop] forced Thrust after Rising ended (action %u)", act);
+        return;
     }
+    g_pending_time += dt;
+    if (g_pending_time > 1.0f) {
+        g_force_pending = false;
+        g_force_seen_rising = false;
+        forge_log(LOG_INFO, "[ls-loop] force Thrust cancelled (Rising Slash never started)");
+    }
+}
+
+// Valor always Fade Slash / Valor finisher helpers.
+static bool hunter_is_fade(u32 hunter)
+{
+    const u32 a = hunter_action(hunter);
+    return a == 8 || a == 28 || a == 29 || a == 40 || a == 41;
+}
+
+static void service_valor_fade(void)
+{
+    if (!g_fade_pending) return;
+    const u32 hunter = local_hunter();
+    if (!g_cfg.valor_fade || !hunter || hunter != g_fade_player || !is_long_sword(hunter) || !hunter_drawn(hunter)) {
+        g_fade_pending = false;
+        return;
+    }
+    const u32 act = hunter_action(hunter);
+    if (hunter_is_fade(hunter)) { g_fade_pending = false; return; } // vanilla fade already started
+    if (g_tick - g_fade_arm_tick < 2) return;
+    // Not fading and a couple of frames passed (Valor pre-state swallowed X+A, or the game ignored it): force it.
+    if (act <= 5 || act == 0) {
+        PlayerDoAction do_action = (PlayerDoAction)(g_text + DO_ACTION);
+        do_action(hunter, ACT_ST_WEAPON, 8, 0);
+        forge_log(LOG_INFO, "[ls-loop] valor fade slash forced (action %u)", act);
+    }
+    g_fade_pending = false;
+}
+
+static void service_valor_finisher(float dt)
+{
+    (void)dt;
+    if (!g_cfg.valor_finisher) {
+        g_valor_pending = false;
+        g_valor_seen_iii = false;
+        return;
+    }
+    const u32 hunter = local_hunter();
+    if (!hunter || !is_long_sword(hunter) || !hunter_drawn(hunter)) {
+        g_valor_pending = false;
+        g_valor_seen_iii = false;
+        return;
+    }
+    const u32 act = hunter_action(hunter);
+
+    if (!g_valor_pending) {
+        if (act == ACT_SPIRIT_III) {
+            g_valor_pending = true;
+            g_valor_seen_iii = true;
+            g_valor_player = hunter;
+            g_valor_time = 0.0f;
+        }
+        return;
+    }
+    if (hunter != g_valor_player) {
+        g_valor_pending = false;
+        g_valor_seen_iii = false;
+        return;
+    }
+    if (dt < 0.0f) dt = 0.0f;
+    if (dt > 0.25f) dt = 0.25f;
+    g_valor_time += dt;
+    if (act == ACT_SPIRIT_III) {
+        if (g_valor_time > 5.0f) { g_valor_pending = false; g_valor_seen_iii = false; return; }
+        const float frame = hunter_anim_frame(hunter);
+        if (frame < (float)FRAME_SPIRIT_III_CHAIN) return;
+    } else if (!g_valor_seen_iii) {
+        return;
+    }
+    PlayerDoAction do_action = (PlayerDoAction)(g_text + DO_ACTION);
+    do_action(hunter, ACT_ST_WEAPON, ACT_ROUNDSLASH, 0);
+    forge_log(LOG_INFO, "[ls-loop] valor finisher: forced Spirit Roundslash (previous action %u)", act);
+    g_valor_pending = false;
+    g_valor_seen_iii = false;
 }
 
 // Circle loop: one tap of A picks the next step from the hunter's current action.
@@ -514,7 +655,7 @@ static void circle_loop_tap(u32 hunter)
 {
     if (g_force_pending) return;
     if (hunter_is_rising(hunter)) {
-        // After Rising Slash the game refuses A: start Thrust directly once Rising Slash is over.
+        // After Rising Slash the game refuses A: start Thrust directly at Rising's next-action window.
         arm_force_thrust(hunter);
         return;
     }
@@ -524,7 +665,7 @@ static void circle_loop_tap(u32 hunter)
         return;
     }
     if (g_a_x_tick && g_tick - g_a_x_tick <= 12) {
-        // X (Rising) was just emitted: queue the forced Thrust; it starts after Rising Slash has run its time.
+        // X (Rising) was just emitted: queue the forced Thrust; it starts at Rising's next-action window.
         arm_force_thrust(hunter);
         return;
     }
@@ -532,13 +673,65 @@ static void circle_loop_tap(u32 hunter)
     emit_button(BTN_A);
 }
 
+// Optional drawn controls: while the Long Sword hunter has the sword out, R = sheathe (Y) and ZR = Spirit (R).
+// Sheathed input passes through unchanged. This runs even when both loops are off.
+static u32 swap_drawn_bits(u32 b)
+{
+    const u32 r = b & BTN_R, zr = b & BTN_ZR;
+    u32 out = b & ~(BTN_R | BTN_ZR);
+    if (r) out |= BTN_Y;
+    if (zr) out |= BTN_R;
+    return out;
+}
+
+static u32 apply_drawn_controls(u32 mapped, bool drawn)
+{
+    (void)mapped; (void)drawn;
+    return mapped;
+}
+
+// The hunter reads the raw pad state built by main+0xBAC204, not only the translated gameplay word. With the optional
+// drawn controls on, the raw held word is swapped there (R = Y sheathe, ZR = R spirit) while the Long Sword is out.
+typedef u32 (*PadRawRead)(u32 a0, u32 a1, u32 a2, u32 *state);
+static void *g_orig_raw;
+static bool g_raw_hooked;
+
+static bool g_was_drawn;       // weapon drawn on the previous raw read (screen: LS only)
+static bool g_r_draw_guard;    // R was held across the sheathe -> draw transition: keep it R until released
+
+static u32 hook_pad_raw_read(u32 a0, u32 a1, u32 a2, u32 *state)
+{
+    PadRawRead original = (PadRawRead)g_orig_raw;
+    u32 r = original(a0, a1, a2, state);
+    if (!g_cfg.remap_drawn || !state) {
+        g_was_drawn = false;
+        g_r_draw_guard = false;
+        return r;
+    }
+    const u32 hunter = local_hunter();
+    const bool drawn = hunter && is_long_sword(hunter) && hunter_drawn(hunter);
+    if (!drawn) {
+        g_was_drawn = false;
+        g_r_draw_guard = false;
+        return r;
+    }
+    const u32 held = state[0];
+    if (!g_was_drawn) {
+        // Just drawn (e.g. running R + X draw): an R still held from before the draw must not become Y (sheathe).
+        g_r_draw_guard = (held & BTN_R) != 0;
+        g_was_drawn = true;
+    } else if (!(held & BTN_R)) {
+        g_r_draw_guard = false;
+    }
+    u32 out = swap_drawn_bits(held);
+    if (g_r_draw_guard) out = (out & ~BTN_Y) | BTN_R;
+    state[0] = out;
+    return r;
+}
+
 static u32 translate_gameplay_pad(u32 view, u32 native)
 {
     PadTranslate original = (PadTranslate)g_orig_pad;
-    if (!g_cfg.triangle && !g_cfg.circle) {
-        g_loop = LOOP_NONE;
-        return original(view, native);
-    }
 
     const u32 pad_global = word(g_text + PAD_GLOBAL_GOT);
     const u32 pad = pad_global ? word(pad_global) : 0;
@@ -548,7 +741,6 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
         return original(view, native);
     }
 
-    ++g_tick;
     const bool phys_x = (native & BTN_X) != 0;
     const bool phys_a = (native & BTN_A) != 0;
     const bool tap_x = phys_x && !g_prev_x;
@@ -556,17 +748,47 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
     g_prev_x = phys_x;
     g_prev_a = phys_a;
 
-    // Buttons held since a loop timeout stay swallowed until released.
-    if (g_stale_mask) g_stale_mask &= native;
-
     const u32 hunter = local_hunter();
     const bool ls = hunter && is_long_sword(hunter);
     const bool drawn = hunter_drawn(hunter);
-
     if (!ls) {
         if (g_loop != LOOP_NONE) stop_loop("not a Long Sword hunter");
-        return original(view, native & ~g_stale_mask);
+        g_fade_prev_chord = false;
+        return original(view, native);
     }
+
+    // Valor always Fade Slash: physical X+A chord tap while drawn (runs with loops on or off).
+    {
+        const bool chord = phys_x && phys_a;
+        if (g_cfg.valor_fade && drawn && chord && !g_fade_prev_chord) {
+            g_fade_pending = true;
+            g_fade_player = hunter;
+            g_fade_arm_tick = g_tick;
+        }
+        g_fade_prev_chord = chord;
+    }
+
+    if (!g_cfg.triangle && !g_cfg.circle) {
+        // Loops off: still apply the optional drawn controls for the Long Sword hunter.
+        g_loop = LOOP_NONE;
+        const bool hd = drawn;
+        const u32 mapped = apply_drawn_controls(native, hd);
+        if (mapped != native) {
+            static u32 logged_in, logged_out;
+            if (mapped != logged_out || native != logged_in) {
+                forge_log(LOG_INFO, "[ls-loop] input %x -> %x", native, mapped);
+                logged_in = native;
+                logged_out = mapped;
+            }
+        }
+        return original(view, mapped);
+    }
+
+    // Buttons held since a loop timeout stay swallowed until released.
+    if (g_stale_mask) g_stale_mask &= native;
+
+    // Helper for every early return below: pass the (possibly remapped) word to the game.
+#define PASS(native_word) original(view, apply_drawn_controls((native_word) & ~g_stale_mask, drawn))
 
     if (g_loop == LOOP_X && !g_cfg.triangle) stop_loop("triangle loop disabled");
     if (g_loop == LOOP_A && !g_cfg.circle) stop_loop("circle loop disabled");
@@ -581,7 +803,7 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
             // Sheathed: vanilla draw slash first (physical X passes through untouched, no synthetic A at all).
             start_x = true;
         }
-        if (!start_x && !start_a) return original(view, native & ~g_stale_mask);
+        if (!start_x && !start_a) return PASS(native);
 
         g_loop = start_x ? LOOP_X : LOOP_A;
         g_step = 0;
@@ -595,7 +817,7 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
             g_armed_draw = true;
             g_block_r = (native & BTN_R) != 0;
             forge_log(LOG_INFO, "[ls-loop] X loop armed from sheathed (draw slash first)");
-            return original(view, mask_sprint_r(native) & ~g_stale_mask);
+            return PASS(mask_sprint_r(native));
         }
         g_armed_draw = false;
         if (start_x) {
@@ -608,14 +830,14 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
         }
     } else if (g_armed_draw) {
         // Sheathed/drawing phase of the triangle loop: pass vanilla input, no synthetic buttons at all.
-        if (!drawn) return original(view, mask_sprint_r(native) & ~g_stale_mask);
+        if (!drawn) return PASS(mask_sprint_r(native));
         // Weapon is out: the draw slash was the first hit; the next tap emits X (Overhead).
         g_armed_draw = false;
         g_step = 0;
         g_press_left = 0;
         g_cur_bit = 0;
         g_last_tap_tick = g_tick;
-        return original(view, mask_sprint_r(native) & ~g_stale_mask);
+        return PASS(mask_sprint_r(native));
     } else {
         const bool trigger_tap = g_loop == LOOP_X ? tap_x : tap_a;
         const bool other_tap = g_loop == LOOP_X ? tap_a : tap_x;
@@ -624,7 +846,7 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
         // and let this frame's input through untouched.
         if (other_tap) {
             stop_loop("other attack button tapped");
-            return original(view, native & ~g_stale_mask);
+            return PASS(native);
         }
 
         if (trigger_tap) g_last_tap_tick = g_tick;
@@ -632,7 +854,7 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
             stop_loop("no tap (grace timeout)");
             // Swallow whatever is still held so the held button does not leak into the game as an attack.
             g_stale_mask = native & (BTN_X | BTN_A);
-            return original(view, native & ~g_stale_mask);
+            return PASS(native);
         }
 
         if (trigger_tap && g_since_press >= g_cfg.hold + g_cfg.gap) {
@@ -658,6 +880,8 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
     if (g_block_r) mapped = mask_sprint_r(mapped);
     mapped &= ~g_stale_mask;
 
+    mapped = apply_drawn_controls(mapped, drawn);
+
     if (mapped != native) {
         static u32 last_logged_in, last_logged_out;
         if (mapped != last_logged_out || native != last_logged_in) {
@@ -667,6 +891,7 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
         }
     }
     return original(view, mapped);
+#undef PASS
 }
 
 static bool chainable_entry(u32 address)
@@ -684,8 +909,8 @@ EXPORT void forge_onLoad(struct PluginInfo *info)
     static const char name[] = "LS Loop (Newgen Triangle & Circle)";
     if (!info) return;
     info->major = 1;
-    info->minor = 4;
-    info->patch = 3;
+    info->minor = 5;
+    info->patch = 7;
     u32 i = 0;
     for (; i < sizeof(name) && i < sizeof(info->name); ++i) info->name[i] = name[i];
     for (; i < sizeof(info->name); ++i) info->name[i] = 0;
@@ -709,6 +934,12 @@ EXPORT void forge_onInit(void)
     g_hooked = g_orig_pad != 0;
     forge_log(g_hooked ? LOG_INFO : LOG_ERROR, "[ls-loop] %s",
               g_hooked ? "pad hook installed" : "pad hook FAILED");
+    void *raw_orig = 0;
+    struct ForgeHook raw_hook = forge_hook_create((void *)(g_text + PAD_RAW_READ), (void *)hook_pad_raw_read, &raw_orig);
+    g_orig_raw = raw_orig ? raw_orig : raw_hook.original;
+    g_raw_hooked = g_orig_raw != 0;
+    forge_log(g_raw_hooked ? LOG_INFO : LOG_WARN, "[ls-loop] %s",
+              g_raw_hooked ? "raw pad hook installed" : "raw pad hook FAILED");
 }
 
 EXPORT void forge_onUpdate(float dt)
@@ -718,6 +949,9 @@ EXPORT void forge_onUpdate(float dt)
         g_save_pending = false;
         settings_write();
     }
+    ++g_tick;
     if (!g_hooked) return;
     service_force_thrust(dt);
+    service_valor_finisher(dt);
+    service_valor_fade();
 }
