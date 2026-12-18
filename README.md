@@ -6,13 +6,13 @@ A Forge plugin for **Monster Hunter Generations Ultimate 1.4.0** (Switch / Ryuji
 
 ## Features
 
-Look below dawg, i'm not explaining twice.
+Look below dawg, I'm not explaining twice.
 
 ## Settings (Purple-lib, optional)
 
 Install [Purple-lib](https://gamebanana.com/mods/740376) r34 or newer (API v5). Then open:
 
-**Options > Mod Options > LS Loop**
+**Options > Mod Options > Long Sword Loop**
 
 | Row | Default | Meaning |
 | --- | --- | --- |
@@ -26,24 +26,24 @@ Changes apply immediately and are saved to `ls_loop.ini` in the save folder when
 
 ## Install
 
-1. Install Forge first (1.4.0 or newer; 1.5.1 / 2.0.0 recommended).
-2. Copy the `LS-loop` folder from `out/` into your mods folder:
+1. Build or download from [releases](https://github.com/BeLfayza/MHGU-LS-Loop/releases)
+2. Copy the `LS-loop` folder from `out/` if you Build or from inside the .zip if you download into your mods folder:
 
 ```
 <mods folder>/LS-loop/romfs/nativeNX/plugins/ls_loop.nro
 ```
 
 - **Ryujinx / Eden / Atmosphère:** `<MHGU mods folder>/LS-loop/romfs/nativeNX/plugins/ls_loop.nro`
-- **MHGU Recomp (PC):** `mods/LS-loop/romfs/nativeNX/plugins/ls_loop.nro`
+- **MHGU Recomp (PC/Android):** `mods/LS-loop/romfs/nativeNX/plugins/ls_loop.nro`
 
-3. Start the game. The log should show `[ls-loop] pad hook installed`.
+3. Start the game. Go to a Quest and start Hunting (I guess bro).
 
-Never tested in-game by the build author — please report issues with the `[ls-loop]` log lines.
+Please report issues with the `[ls-loop]` log lines.
 
 ## Notes
 
 - Built for MHGU 1.4.0 (build `FB08F1D20FD1204FE7070672777F869B`).
-- Might conflict with other input mods that rewrite gameplay X/A (e.g. Type 5 / Better Inputs). Test without them first.
+- Might conflict with other input mods that rewrite gameplay controls.
 
 ## Build
 
