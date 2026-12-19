@@ -18,9 +18,11 @@ Install [Purple-lib](https://gamebanana.com/mods/740376) r34 or newer (API v5). 
 | --- | --- | --- |
 | Triangle loop (X) | On | Tap X loops Overhead > Thrust > Rising (also from sheathed) |
 | Circle loop (A) | On | Tap A loops Thrust > Rising > Thrust |
-| Drawn controls | Off | While drawn: R = sheathe (Y), ZR = Spirit (R). Sheathed R (sprint) is unchanged. Uses R/ZR swap on the pad word |
+| Newgen Drawn Control | Off | While drawn: R = sheathe (Y), ZR = Spirit (R). While sheathed: ZR = Special Draw (R+X+A). Sheathed R (sprint) is unchanged |
 | Valor finisher | Off | Valor style: Spirit Roundslash after Spirit Slash III works even before Valor state |
 | Valor always Fade Slash | Off | Valor style: allows Fade Slash (X+A) before Valor state |
+| Adept Reckoning to Roundslash | Off | Adept style: change Spirit Reckoning to Spirit Roundslash for easier hit |
+| Adept Spirit Moves after Evade | Off | Adept style: allow performing Spirit Moves without pressing X first after evading |
 
 Changes apply immediately and are saved to `ls_loop.ini` in the save folder when the page closes. Without Purple-lib the plugin still works with the defaults (both loops On, optional features Off).
 
