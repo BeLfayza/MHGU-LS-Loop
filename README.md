@@ -22,7 +22,7 @@ Install [Purple-lib](https://gamebanana.com/mods/740376) r34 or newer (API v5). 
 | Valor finisher | Off | Valor style: Spirit Roundslash after Spirit Slash III works even before Valor state |
 | Valor always Fade Slash | Off | Valor style: allows Fade Slash (X+A) before Valor state |
 | Adept Reckoning to Roundslash | Off | Adept style: change Spirit Reckoning to Spirit Roundslash for easier hit |
-| Adept Spirit Moves after Evade | Off | Adept style: allow performing Spirit Moves without pressing X first after evading |
+| Adept Spirit Moves after Evade | Off | Adept style: in the just-evade window, press Spirit (R, or ZR / R+X+A while sheathed) to force Spirit Reckoning / Roundslash without X first; works both drawn and sheathed |
 
 Changes apply immediately and are saved to `ls_loop.ini` in the save folder when the page closes. Without Purple-lib the plugin still works with the defaults (both loops On, optional features Off).
 

@@ -157,8 +157,10 @@ enum { MOTION_SPIRIT_III = 0x500 + 108 };
 static bool hunter_is_spirit_iii(u32 act) { return act == ACT_SPIRIT_III || act == ACT_SPIRIT_III_ALT; }
 // Adept style Spirit Reckoning: action 67 / motion 0x5BA (WORLD_RECKONING_ACTION from the World-LS mod data).
 enum { ACT_RECKONING = 67, ACT_RECKONING_ALT = 117, ACT_DIVIDING = 85, MOTION_RECKONING = 0x5ba, MOTION_DIVIDING = 0x5b9 };
-// Just-evade dash motions (state 1, action 0): 0x5B4..0x5B6.
+// Just-evade dash motions (state 1, action 0): 0x5B4..0x5B6 when drawn. While sheathed the same run-in uses the
+// sheathed motion set: 0x95..0x97 (seen in logs: state 1, action 0, motion 95 > 96 > 97).
 enum { MOTION_EVADE_DASH_A = 0x5b4, MOTION_EVADE_DASH_B = 0x5b6 };
+enum { MOTION_EVADE_SHEATH_A = 0x95, MOTION_EVADE_SHEATH_B = 0x97 };
 #define HUNTER_MOTION 0x4b4u  // u16 current LMT motion slot (motion = 0x500 + slot)
 enum { LOG_INFO = 1, LOG_WARN = 2, LOG_ERROR = 3 };
 enum { LOOP_NONE = 0, LOOP_X = 1, LOOP_A = 2 };
@@ -330,7 +332,7 @@ static bool plib_row(void *ctx, u32 language, u32 index, PurpleLibOptionRow *out
         return true;
     case 2:
         out->name = "Newgen Drawn Control";
-        out->help = "While drawn: R sheathes (Y), ZR does Spirit (R). Sheathed controls are unchanged.";
+        out->help = "While drawn: R sheathes (Y), ZR does Spirit (R), Special Draw using ZR too. Sheathed controls are unchanged.";
         out->labels = k_off_on;
         out->label_count = 2;
         return true;
@@ -354,7 +356,7 @@ static bool plib_row(void *ctx, u32 language, u32 index, PurpleLibOptionRow *out
         return true;
     case 6:
         out->name = "Adept Spirit Moves after Evade";
-        out->help = "Adept style: Allow performing Spirit Moves without needing to press X first after Evading.";
+        out->help = "Adept style: Skip the need to land a Dividing Slash (X) to perform Spirit Moves (R).";
         out->labels = k_off_on;
         out->label_count = 2;
         return true;
@@ -488,6 +490,7 @@ static u32 g_adept_arm_tick;
 static u32 g_adept_r_tick;       // tick when the automatic R press starts (0 = none)
 static u32 g_adept_retries;      // automatic R retry count
 static bool g_adept_prev_r;      // previous frame's spirit (R) state
+static bool g_adept_chord_swallow; // sheathed Spirit chord triggered: keep swallowing it until released
 
 // Frame thresholds taken from the game's LMT clips for the Long Sword (same data the World/Rise style LS mod uses:
 // gu_clip 107 = Rising Slash, length 137 frames, next-action window flag 0x300 opens at frame 100; clip 108 =
@@ -671,7 +674,8 @@ static void service_valor_fade(void)
 {
     if (!g_fade_pending) return;
     const u32 hunter = local_hunter();
-    if (!g_cfg.valor_fade || !hunter || hunter != g_fade_player || !is_long_sword(hunter) || !hunter_drawn(hunter)) {
+    if (!g_cfg.valor_fade || !hunter || hunter != g_fade_player || !is_long_sword(hunter) || !hunter_drawn(hunter)
+        || hunter_style(hunter) != STYLE_VALOR) {
         g_fade_pending = false;
         return;
     }
@@ -687,15 +691,16 @@ static void service_valor_fade(void)
     g_fade_pending = false;
 }
 
-// Adept Spirit Moves after Evade (optional): during the Adept just-evade dash (state 1, action 0, motions
-// 0x5B4..0x5B6; also the short settle after it, state 2 action 0), pressing the Spirit button (R) starts the Spirit
-// move directly through the player's "do" function, the same way Thrust is forced after Rising Slash. No X press and
-// no X hit is needed: the R press itself is turned into the forced action.
+// Adept Spirit Moves after Evade (optional): during the Adept just-evade run-in (state 1, action 0, motions
+// 0x5B4..0x5B6 — only a perfect evade does this run-in), pressing the Spirit button (R) starts the Spirit move
+// directly through the player's "do" function, the same way Thrust is forced after Rising Slash. No X press and
+// no X hit is needed. Regular evades go straight to state 2 motion 0x504 and never arm this; other styles never arm it.
 static void service_adept_evade(void)
 {
     const u32 h = local_hunter();
-    const bool ok = g_cfg.adept_evade && h && is_long_sword(h) && hunter_drawn(h);
-    if (!ok) { g_adept_evade_armed = false; g_adept_dividing_done = false; return; }
+    // Drawn and sheathed both work: the window is the same Adept just-evade run-in frames.
+    const bool ok = g_cfg.adept_evade && h && is_long_sword(h) && hunter_style(h) == STYLE_ADEPT;
+    if (!ok) { g_adept_evade_armed = false; g_adept_force = false; g_adept_dividing_done = false; return; }
 
     if (g_adept_force) {
         g_adept_force = false;
@@ -703,8 +708,8 @@ static void service_adept_evade(void)
         const bool round = g_cfg.adept_reckoning != 0;
         const u32 act = hunter_action(h);
         do_action(h, ACT_ST_WEAPON, round ? ACT_ROUNDSLASH : ACT_RECKONING, 0);
-        forge_log(LOG_INFO, "[ls-loop] adept evade: forced %s through do (was action %u)",
-                  round ? "Spirit Roundslash" : "Spirit Reckoning", act);
+        forge_log(LOG_INFO, "[ls-loop] adept evade: forced %s through do (was action %u drawn %u)",
+                  round ? "Spirit Roundslash" : "Spirit Reckoning", act, (u32)hunter_drawn(h));
         g_adept_evade_armed = false;
         return;
     }
@@ -712,20 +717,25 @@ static void service_adept_evade(void)
     const u32 act = hunter_action(h);
     const u32 motion = half(h + HUNTER_MOTION);
     const u32 st = half(h + HUNTER_ACTION_STATE);
-    // Adept just-evade dash: state 1, action 0, motion 0x5B4..0x5B6 (the dash lasts as long as these motions play);
-    // after the dash a short settle (state 2 action 0 motion 0x504) still counts. Regular rolls are not Adept dodges.
-    const bool dash = st == 1 && act == 0 && motion >= MOTION_EVADE_DASH_A && motion <= MOTION_EVADE_DASH_B;
-    const bool settle = st == 2 && act == 0;
-    if (dash || settle) {
-        if (!g_adept_evade_armed) forge_log(LOG_INFO, "[ls-loop] adept dodge window open (state %u motion %x)", st, motion);
+    const bool drawn = hunter_drawn(h);
+    // Adept just-evade run-in: state 1, action 0. Drawn uses motion 0x5B4..0x5B6; sheathed uses the sheathed
+    // motion set 0x95..0x97 (confirmed in logs). Regular evades go straight to state 2 and never open this.
+    const bool just_evade = st == 1 && act == 0
+        && ((drawn && motion >= MOTION_EVADE_DASH_A && motion <= MOTION_EVADE_DASH_B)
+            || (!drawn && motion >= MOTION_EVADE_SHEATH_A && motion <= MOTION_EVADE_SHEATH_B));
+    if (just_evade) {
+        if (!g_adept_evade_armed) {
+            forge_log(LOG_INFO, "[ls-loop] adept just-evade window open (motion %x drawn %u)", motion, (u32)drawn);
+        }
         g_adept_evade_armed = true;
         g_adept_evade_player = h;
         g_adept_arm_tick = g_tick;
         return;
     }
-    // The window closes once the dodge/settle is over (a few frames of grace for input lag).
-    if (g_adept_evade_armed && (h != g_adept_evade_player || g_tick - g_adept_arm_tick > 8)) {
+    // Close shortly after the run-in ends (small grace for input lag); regular evades never opened it.
+    if (g_adept_evade_armed && (h != g_adept_evade_player || g_tick - g_adept_arm_tick > 4)) {
         g_adept_evade_armed = false;
+        g_adept_force = false;
     }
 }
 
@@ -733,12 +743,15 @@ static void service_adept_reckoning(void)
 {
     if (!g_cfg.adept_reckoning) { g_adept_pending = false; return; }
     const u32 hunter = local_hunter();
-    if (!hunter || !is_long_sword(hunter) || !hunter_drawn(hunter)) { g_adept_pending = false; return; }
+    if (!hunter || !is_long_sword(hunter) || !hunter_drawn(hunter) || hunter_style(hunter) != STYLE_ADEPT) {
+        g_adept_pending = false;
+        return;
+    }
     const u32 act = hunter_action(hunter);
     const u32 motion = half(hunter + HUNTER_MOTION);
     if (!g_adept_pending) {
-        // Adept's Spirit Reckoning: action 67 (motion 0x5BA). Valor's Reckoning is action 117: exclude Valor style.
-        if ((act == ACT_RECKONING || motion == MOTION_RECKONING) && hunter_style(hunter) != STYLE_VALOR) {
+        // Adept's Spirit Reckoning: action 67 / motion 0x5BA. Adept style only.
+        if (act == ACT_RECKONING || motion == MOTION_RECKONING) {
             g_adept_pending = true;
             g_adept_player = hunter;
             g_adept_arm_tick = g_tick;
@@ -770,10 +783,8 @@ static void service_valor_finisher(float dt)
     const u32 act = hunter_action(hunter);
     const u32 motion = half(hunter + HUNTER_MOTION);
     const u32 style = hunter_style(hunter);
-    // Valor finisher: Valor only. Do not require a positive match (style read may be uncertain): only skip when the
-    // style is positively known to be something else, because outside Valor the Valor-only Spirit Slash III variant
-    // (motion 0x56C / action 27) does not occur anyway.
-    if (style != STYLE_UNKNOWN && style != STYLE_VALOR) { g_valor_pending = false; g_valor_seen_iii = false; return; }
+    // Valor finisher: Valor style only.
+    if (style != STYLE_VALOR) { g_valor_pending = false; g_valor_seen_iii = false; return; }
     const bool spirit_iii = hunter_is_spirit_iii(act) || motion == MOTION_SPIRIT_III;
     if (act != g_dbg_last_act || motion != g_dbg_last_motion) {
         g_dbg_last_act = act;
@@ -931,10 +942,10 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
         native = (native & ~BTN_ZR) | BTN_R | BTN_X | BTN_A;
     }
 
-    // Valor always Fade Slash: physical X+A chord tap while drawn (runs with loops on or off).
+    // Valor always Fade Slash: physical X+A chord tap while drawn (Valor style only).
     {
         const bool chord = phys_x && phys_a;
-        if (g_cfg.valor_fade && drawn && chord && !g_fade_prev_chord) {
+        if (g_cfg.valor_fade && drawn && chord && !g_fade_prev_chord && hunter_style(hunter) == STYLE_VALOR) {
             g_fade_pending = true;
             g_fade_player = hunter;
             g_fade_arm_tick = g_tick;
@@ -942,26 +953,31 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
         g_fade_prev_chord = chord;
     }
 
-    // Adept Spirit Moves after Evade: during the Adept dodge window (armed by service_adept_evade), a press of the
-    // Spirit button (R) forces the Spirit move directly (service_adept_evade calls "do"). While the force is pending
-    // the Spirit button is swallowed so vanilla cannot start a second one.
-    if (g_cfg.adept_evade && drawn) {
+    // Adept Spirit Moves after Evade: during the Adept just-evade window (drawn motions 0x5B4..0x5B6, sheathed
+    // motions 0x95..0x97, armed by service_adept_evade, Adept style only), a press of the Spirit button (R, or
+    // the sheathed ZR/R+X+A Spirit chord) forces the Spirit move directly (service_adept_evade calls "do"). While
+    // the force is pending the Spirit input is swallowed.
+    if (g_cfg.adept_evade && hunter_style(hunter) == STYLE_ADEPT) {
+        const u32 spirit_bits = BTN_R | BTN_X | BTN_A;
+        const bool sheathed_chord = (native & spirit_bits) == spirit_bits;
         const bool spirit = (native & BTN_R) != 0;   // after any drawn-control swap R is Spirit
         const bool spirit_tap = spirit && !g_adept_prev_r;
         g_adept_prev_r = spirit;
+        if (!spirit) g_adept_chord_swallow = false;
+        else if (g_adept_chord_swallow) native &= ~spirit_bits;
         if (g_adept_force) {
-            native &= ~BTN_R;
-        } else if (spirit_tap) {
-            if (g_adept_evade_armed) {
-                g_adept_force = true;
-                native &= ~BTN_R;
-                forge_log(LOG_INFO, "[ls-loop] adept evade: R pressed in dodge window (state %u action %u motion %x)",
-                          (u32)half(hunter + HUNTER_ACTION_STATE), (u32)hunter_action(hunter), (u32)half(hunter + HUNTER_MOTION));
-            } else {
-                forge_log(LOG_INFO, "[ls-loop] adept evade: R tap outside dodge window (state %u action %u motion %x)",
-                          (u32)half(hunter + HUNTER_ACTION_STATE), (u32)hunter_action(hunter), (u32)half(hunter + HUNTER_MOTION));
-            }
+            native &= ~spirit_bits;
+        } else if (spirit_tap && g_adept_evade_armed) {
+            g_adept_force = true;
+            if (sheathed_chord) g_adept_chord_swallow = true;
+            native &= ~(sheathed_chord ? spirit_bits : BTN_R);
+            forge_log(LOG_INFO, "[ls-loop] adept evade: R pressed in just-evade window (state %u action %u motion %x drawn %u)",
+                      (u32)half(hunter + HUNTER_ACTION_STATE), (u32)hunter_action(hunter), (u32)half(hunter + HUNTER_MOTION),
+                      (u32)drawn);
         }
+    } else {
+        g_adept_prev_r = false;
+        g_adept_chord_swallow = false;
     }
 
     if (!g_cfg.triangle && !g_cfg.circle) {
@@ -1106,7 +1122,7 @@ EXPORT void forge_onLoad(struct PluginInfo *info)
     if (!info) return;
     info->major = 1;
     info->minor = 5;
-    info->patch = 29;
+    info->patch = 35;
     u32 i = 0;
     for (; i < sizeof(name) && i < sizeof(info->name); ++i) info->name[i] = name[i];
     for (; i < sizeof(info->name); ++i) info->name[i] = 0;
