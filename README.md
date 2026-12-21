@@ -16,10 +16,11 @@ Install [Purple-lib](https://gamebanana.com/mods/740376) r34 or newer (API v5). 
 
 | Row | Default | Meaning |
 | --- | --- | --- |
-| Triangle loop (X) | On | Tap X loops Overhead > Thrust > Rising (also from sheathed) |
-| Circle loop (A) | On | Tap A loops Thrust > Rising > Thrust |
+| X Loop | On | Tap X loops Overhead > Thrust > Rising |
+| A Loop | On | Tap A loops Thrust > Rising > Thrust |
+| 3 Hunter Arts | Off | Allow bringing 3 Hunter Arts in all style |
 | Newgen Drawn Control | Off | While drawn: R = sheathe (Y), ZR = Spirit (R). While sheathed: ZR = Special Draw (R+X+A). Sheathed R (sprint) is unchanged |
-| Valor finisher | Off | Valor style: Spirit Roundslash after Spirit Slash III works even before Valor state |
+| Valor Spirit Roundslash | Off | Valor style: unlock Spirit Roundslash on non-Valor Spirit Combo |
 | Valor always Fade Slash | Off | Valor style: allows Fade Slash (X+A) before Valor state |
 | Adept Reckoning to Roundslash | Off | Adept style: change Spirit Reckoning to Spirit Roundslash for easier hit |
 | Adept Spirit Moves after Evade | Off | Adept style: in the just-evade window, press Spirit (R, or ZR / R+X+A while sheathed) to force Spirit Reckoning / Roundslash without X first; works both drawn and sheathed |
