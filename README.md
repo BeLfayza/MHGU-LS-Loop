@@ -19,6 +19,7 @@ Install [Purple-lib](https://gamebanana.com/mods/740376) r34 or newer (API v5). 
 | X Loop | On | Tap X loops Overhead > Thrust > Rising |
 | A Loop | On | Tap A loops Thrust > Rising > Thrust |
 | 3 Hunter Arts | Off | Allow bringing 3 Hunter Arts in all style |
+| Allow Diff Lv Hunter Arts | Off | Allow bringing different Hunter Arts Level at once (for example Sakura Slash I + II + III) |
 | Newgen Drawn Control | Off | While drawn: R = sheathe (Y), ZR = Spirit (R). While sheathed: ZR = Special Draw (R+X+A). Sheathed R (sprint) is unchanged |
 | Valor Spirit Roundslash | Off | Valor style: unlock Spirit Roundslash on non-Valor Spirit Combo |
 | Valor always Fade Slash | Off | Valor style: allows Fade Slash (X+A) before Valor state |

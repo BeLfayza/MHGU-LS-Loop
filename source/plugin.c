@@ -170,6 +170,10 @@ enum {
 };
 enum { MOTION_SPIRIT_III = 0x500 + 108 };
 static bool hunter_is_spirit_iii(u32 act) { return act == ACT_SPIRIT_III || act == ACT_SPIRIT_III_ALT; }
+// Valor State: the 3-byte style flag word at hunter+0x2749 has bit 0x4000 set while Valor State is active
+// (set by the Valor gauge routine at 0x4a34b8 -> 0x4a3514, cleared when the state ends at 0x5027fc).
+// That bit lives in byte hunter+0x274a bit 6 (0x40).
+enum { HUNTER_VALOR_FLAGS = 0x2749 };
 // Adept style Spirit Reckoning: action 67 / motion 0x5BA (WORLD_RECKONING_ACTION from the World-LS mod data).
 enum { ACT_RECKONING = 67, ACT_RECKONING_ALT = 117, ACT_DIVIDING = 85, MOTION_RECKONING = 0x5ba, MOTION_DIVIDING = 0x5b9 };
 // Just-evade dash motions (state 1, action 0): 0x5B4..0x5B6 when drawn. While sheathed the same run-in uses the
@@ -184,6 +188,10 @@ enum { LONG_SWORD = 7 };
 static u32 word(u32 a) { return *(const volatile u32 *)a; }
 static u16 half(u32 a) { return *(const volatile u16 *)a; }
 static u8 byte(u32 a) { return *(const volatile u8 *)a; }
+static bool hunter_valor_state(u32 hunter)
+{
+    return (byte(hunter + HUNTER_VALOR_FLAGS + 1) & 0x40) != 0;
+}
 
 static u32 g_text;
 static void *g_orig_pad;
@@ -200,11 +208,12 @@ static struct {
     bool adept_reckoning; // optional (default off): Adept style Spirit Reckoning -> Spirit Roundslash
     bool adept_evade;     // optional (default off): Adept: R after evade does the Spirit move without X first
     bool three_arts;      // optional (default off): all styles can equip 3 Hunter Arts
+    bool diff_lv_arts;    // optional (default off): allow different levels of the same Hunter Art at once
     int hold;            // frames each emitted button is held
     int gap;             // minimum frames between two emitted presses
     int grace;           // frames without a tap before the loop resets
     int force_ms;        // circle loop: seconds x10 (120 = 1.2 s) of Rising Slash before forcing Thrust
-} g_cfg = { true, true, false, false, false, false, false, false, 2, 2, 12, 120 };
+} g_cfg = { true, true, false, false, false, false, false, false, false, 2, 2, 12, 120 };
 
 // Settings file in the save data root: loaded once at start, written when Purple-lib's page closes after a change.
 #define SETTINGS_FILE "ls_loop.ini"
@@ -248,6 +257,7 @@ static void settings_parse(const char *s, const char *end)
             else if (key_is(s, "adept_reckoning", klen)) g_cfg.adept_reckoning = n != 0;
             else if (key_is(s, "adept_spirit_evade", klen)) g_cfg.adept_evade = n != 0;
             else if (key_is(s, "three_hunter_arts", klen)) g_cfg.three_arts = n != 0;
+            else if (key_is(s, "allow_diff_lv_arts", klen)) g_cfg.diff_lv_arts = n != 0;
         }
         s = eol;
         while (s < end && (*s == '\n' || *s == '\r')) s++;
@@ -276,7 +286,9 @@ static void settings_read_once(void)
             }
             nnfs_CloseFile(f);
         }
-        forge_log(LOG_INFO, "[ls-loop] settings read: triangle=%u circle=%u", (u32)g_cfg.triangle, (u32)g_cfg.circle);
+        forge_log(LOG_INFO, "[ls-loop] settings read: triangle=%u circle=%u three_arts=%u diff_lv_arts=%u",
+                  (u32)g_cfg.triangle, (u32)g_cfg.circle, (u32)g_cfg.three_arts,
+                  (u32)g_cfg.diff_lv_arts);
     }
     forge_fs_unmountSaveData();
 }
@@ -310,6 +322,7 @@ static void settings_write(void)
     q = put_line(q, "adept_reckoning", g_cfg.adept_reckoning);
     q = put_line(q, "adept_spirit_evade", g_cfg.adept_evade);
     q = put_line(q, "three_hunter_arts", g_cfg.three_arts);
+    q = put_line(q, "allow_diff_lv_arts", g_cfg.diff_lv_arts);
     u32 len = (u32)(q - buf);
     bool ok = false;
     FsFile f;
@@ -339,13 +352,13 @@ static bool plib_row(void *ctx, u32 language, u32 index, PurpleLibOptionRow *out
     (void)ctx; (void)language;
     switch (index) {
     case 0:
-        out->name = "X Attack loop";
+        out->name = "X Attack Loop";
         out->help = "Tap X: Overhead Slash > Thrust > Rising Slash.";
         out->labels = k_off_on;
         out->label_count = 2;
         return true;
     case 1:
-        out->name = "A Attack loop";
+        out->name = "A Attack Loop";
         out->help = "Tap A: Thrust > Rising Slash > Thrust.";
         out->labels = k_off_on;
         out->label_count = 2;
@@ -357,30 +370,36 @@ static bool plib_row(void *ctx, u32 language, u32 index, PurpleLibOptionRow *out
         out->label_count = 2;
         return true;
     case 3:
+        out->name = "Allow Diff Lv Hunter Arts";
+        out->help = "Allow bringing Hunter Arts with different Levels at once.";
+        out->labels = k_off_on;
+        out->label_count = 2;
+        return true;
+    case 4:
         out->name = "Newgen Drawn Control";
         out->help = "While drawn: R sheathes weapon (Y), ZR does Spirit (R), Special Draw using ZR too. Sheathed controls are unchanged.";
         out->labels = k_off_on;
         out->label_count = 2;
         return true;
-    case 4:
+    case 5:
         out->name = "Valor Spirit Roundslash";
         out->help = "Valor style: Press R after Spirit Slash III to do Spirit Roundslash.";
         out->labels = k_off_on;
         out->label_count = 2;
         return true;
-    case 5:
+    case 6:
         out->name = "Valor Always Fade Slash";
         out->help = "Valor style: Allow Fade Slash (X+A) before Valor State.";
         out->labels = k_off_on;
         out->label_count = 2;
         return true;
-    case 6:
+    case 7:
         out->name = "Adept Reckoning to Roundslash";
         out->help = "Adept style: Change Spirit Reckoning to Spirit Roundslash for easier hit.";
         out->labels = k_off_on;
         out->label_count = 2;
         return true;
-    case 7:
+    case 8:
         out->name = "Adept Spirit Moves after Evade";
         out->help = "Adept style: Skip the need to land a Dividing Slash (X) to perform Spirit Moves (R).";
         out->labels = k_off_on;
@@ -398,11 +417,12 @@ static u32 plib_get(void *ctx, u32 index)
     case 0: return g_cfg.triangle ? 1u : 0u;
     case 1: return g_cfg.circle ? 1u : 0u;
     case 2: return g_cfg.three_arts ? 1u : 0u;
-    case 3: return g_cfg.remap_drawn ? 1u : 0u;
-    case 4: return g_cfg.valor_finisher ? 1u : 0u;
-    case 5: return g_cfg.valor_fade ? 1u : 0u;
-    case 6: return g_cfg.adept_reckoning ? 1u : 0u;
-    case 7: return g_cfg.adept_evade ? 1u : 0u;
+    case 3: return g_cfg.diff_lv_arts ? 1u : 0u;
+    case 4: return g_cfg.remap_drawn ? 1u : 0u;
+    case 5: return g_cfg.valor_finisher ? 1u : 0u;
+    case 6: return g_cfg.valor_fade ? 1u : 0u;
+    case 7: return g_cfg.adept_reckoning ? 1u : 0u;
+    case 8: return g_cfg.adept_evade ? 1u : 0u;
     default: return 0;
     }
 }
@@ -419,15 +439,21 @@ static void plib_set(void *ctx, u32 index, u32 value)
             // (style slot counts 2,3,1,1,3,1), once. Valid slots are left alone and this is not done continuously
             // while the option stays off.
             g_clear_arts_pending = true;
+            forge_log(LOG_INFO, "[ls-loop] 3 Hunter Arts turned off: clearing extra Hunter Art slots");
             clear_extra_hunter_arts();
         }
         g_cfg.three_arts = value != 0;
+        forge_log(LOG_INFO, "[ls-loop] 3 Hunter Arts = %u", (u32)g_cfg.three_arts);
         break;
-    case 3: g_cfg.remap_drawn = value != 0; break;
-    case 4: g_cfg.valor_finisher = value != 0; break;
-    case 5: g_cfg.valor_fade = value != 0; break;
-    case 6: g_cfg.adept_reckoning = value != 0; break;
-    case 7: g_cfg.adept_evade = value != 0; break;
+    case 3:
+        g_cfg.diff_lv_arts = value != 0;
+        forge_log(LOG_INFO, "[ls-loop] Allow Diff Lv Hunter Arts = %u", (u32)g_cfg.diff_lv_arts);
+        break;
+    case 4: g_cfg.remap_drawn = value != 0; break;
+    case 5: g_cfg.valor_finisher = value != 0; break;
+    case 6: g_cfg.valor_fade = value != 0; break;
+    case 7: g_cfg.adept_reckoning = value != 0; break;
+    case 8: g_cfg.adept_evade = value != 0; break;
     default: break;
     }
     // The pad hook checks the toggles every frame: a disabled loop stops at once and hidden input passes through.
@@ -443,7 +469,7 @@ static PurpleLibOptions k_plib_options = {
     52,                 // size
     0,                  // context
     plib_title,         // title
-    8,                  // row_count
+    9,                  // row_count
     plib_row,           // row
     plib_get,           // get
     plib_set,           // set
@@ -506,6 +532,8 @@ static bool g_valor_seen_iii;
 static bool g_valor_r_armed; // R was pressed during Spirit Slash III (only R triggers the finisher)
 static u32 g_valor_player;
 static float g_valor_time;
+static u32 g_valor_src_act = 0xffffffffu;
+static u32 g_valor_src_motion = 0xffffffffu;
 
 // Valor always Fade Slash (optional, default off): Valor style blocks Fade Slash (X+A) until Valor state. When X+A is
 // pressed while drawn, wait a couple of frames: if the game already started a Fade Slash (action 8 back / 28 / 29 side
@@ -613,17 +641,37 @@ static void clear_extra_hunter_arts(void)
     if (!g_text) return;
     const u32 hunter = local_hunter_any();
     const u32 eq = hunter ? word(hunter + HUNTER_EQUIPMENT) : 0;
-    if (!eq) return; // try again next update once the player/equipment is loaded
-    const u32 style = hunter_style(hunter);
-    const u32 first_invalid = style <= 5 ? (u32)k_style_art_slots[style] : 1u;
-    if (first_invalid >= 3) {
-        g_clear_arts_pending = false;
-        forge_log(LOG_INFO, "[ls-loop] 3 Hunter Arts off: style %u allows all 3 Hunter Art slots; nothing to clear", style);
+    if (!hunter || !eq) {
+        // Not loaded yet (title / loading / menus): retry every update, but log the wait now and then.
+        static u32 last_wait_log;
+        if (!last_wait_log || g_tick - last_wait_log >= 180) {
+            last_wait_log = g_tick ? g_tick : 1;
+            forge_log(LOG_INFO, "[ls-loop] 3 Hunter Arts off: waiting for player/equipment (hunter=%x equip=%x)",
+                      hunter, eq);
+        }
         return;
     }
+    const u32 style = hunter_style(hunter);
+    if (style > 5) {
+        static u32 last_style_log;
+        if (!last_style_log || g_tick - last_style_log >= 180) {
+            last_style_log = g_tick ? g_tick : 1;
+            forge_log(LOG_WARN, "[ls-loop] 3 Hunter Arts off: waiting for hunting style (hunter=%x equip=%x)",
+                      hunter, eq);
+        }
+        return;
+    }
+    const u32 first_invalid = (u32)k_style_art_slots[style];
+    const u16 a0 = half(eq + EQUIP_ART_SLOTS);
     const u16 a1 = half(eq + EQUIP_ART_SLOTS + 2);
     const u16 a2 = half(eq + EQUIP_ART_SLOTS + 4);
     const u16 sp = half(eq + EQUIP_ART_SP);
+    if (first_invalid >= 3) {
+        g_clear_arts_pending = false;
+        forge_log(LOG_INFO, "[ls-loop] 3 Hunter Arts off: style %u allows all 3 slots (arts %u %u %u; SP %x); nothing to clear",
+                  style, (u32)a0, (u32)a1, (u32)a2, (u32)sp);
+        return;
+    }
     u16 sp_after = sp;
     for (u32 i = first_invalid; i < 3; ++i) {
         *(volatile u16 *)(eq + EQUIP_ART_SLOTS + i * 2) = 0;
@@ -632,11 +680,11 @@ static void clear_extra_hunter_arts(void)
     *(volatile u16 *)(eq + EQUIP_ART_SP) = sp_after;
     g_clear_arts_pending = false;
     if (first_invalid == 2) {
-        forge_log(LOG_INFO, "[ls-loop] 3 Hunter Arts off: style %u allows 2 slots; cleared slot 3 (was %u; SP flags %x -> %x)",
-                  style, (u32)a2, (u32)sp, (u32)sp_after);
+        forge_log(LOG_INFO, "[ls-loop] 3 Hunter Arts off: style %u allows 2 slots; cleared slot 3 (arts %u %u %u; SP %x -> %x)",
+                  style, (u32)a0, (u32)a1, (u32)a2, (u32)sp, (u32)sp_after);
     } else {
-        forge_log(LOG_INFO, "[ls-loop] 3 Hunter Arts off: style %u allows 1 slot; cleared slots 2 and 3 (was %u, %u; SP flags %x -> %x)",
-                  style, (u32)a1, (u32)a2, (u32)sp, (u32)sp_after);
+        forge_log(LOG_INFO, "[ls-loop] 3 Hunter Arts off: style %u allows 1 slot; cleared slots 2 and 3 (arts %u %u %u; SP %x -> %x)",
+                  style, (u32)a0, (u32)a1, (u32)a2, (u32)sp, (u32)sp_after);
     }
 }
 
@@ -793,6 +841,14 @@ static void service_valor_fade(void)
         g_fade_pending = false;
         return;
     }
+    // In Valor State the game has its own Fade Slash (action 142/144) that chains into Spirit Reckoning.
+    // Forcing the normal Fade Slash (action 8) there starts the Valor spirit combo instead, which can end
+    // in Spirit Roundslash. Leave Valor State's Fade Slash to the game.
+    if (hunter_valor_state(hunter)) {
+        forge_log(LOG_INFO, "[ls-loop] valor fade slash skipped in Valor State (action %u)", hunter_action(hunter));
+        g_fade_pending = false;
+        return;
+    }
     const u32 act = hunter_action(hunter);
     if (hunter_is_fade(hunter)) { g_fade_pending = false; return; } // vanilla fade already started
     if (g_tick - g_fade_arm_tick < 2) return;
@@ -887,6 +943,8 @@ static void service_valor_finisher(float dt)
     if (!g_cfg.valor_finisher) {
         g_valor_pending = false;
         g_valor_seen_iii = false;
+        g_valor_src_act = 0xffffffffu;
+        g_valor_src_motion = 0xffffffffu;
         g_valor_r_armed = false;
         return;
     }
@@ -894,6 +952,8 @@ static void service_valor_finisher(float dt)
     if (!hunter || !is_long_sword(hunter) || !hunter_drawn(hunter)) {
         g_valor_pending = false;
         g_valor_seen_iii = false;
+        g_valor_src_act = 0xffffffffu;
+        g_valor_src_motion = 0xffffffffu;
         g_valor_r_armed = false;
         return;
     }
@@ -904,19 +964,25 @@ static void service_valor_finisher(float dt)
     if (style != STYLE_VALOR) {
         g_valor_pending = false;
         g_valor_seen_iii = false;
+        g_valor_src_act = 0xffffffffu;
+        g_valor_src_motion = 0xffffffffu;
         g_valor_r_armed = false;
         return;
     }
-    const bool spirit_iii = hunter_is_spirit_iii(act) || motion == MOTION_SPIRIT_III;
+    // Valor Spirit Roundslash works outside Valor State. In Valor State the spirit combo (actions 48/49/50,
+    // motion 0x56c) chains into Spirit Reckoning instead, so Roundslash must not be forced there.
+    const bool valor_state = hunter_valor_state(hunter);
+    const bool spirit_iii = !valor_state && (hunter_is_spirit_iii(act)
+        || (motion == MOTION_SPIRIT_III && act != ACT_RECKONING && act != ACT_RECKONING_ALT));
     if (act != g_dbg_last_act || motion != g_dbg_last_motion) {
         g_dbg_last_act = act;
         g_dbg_last_motion = motion;
-        forge_log(LOG_INFO, "[ls-loop] action %u motion %x frame %u", act, motion, (u32)hunter_anim_frame(hunter));
+        forge_log(LOG_INFO, "[ls-loop] action %u motion %x frame %u valor=%u", act, motion, (u32)hunter_anim_frame(hunter), (u32)hunter_valor_state(hunter));
     }
     if (!spirit_iii) {
         // Only R triggers the finisher: if R was pressed during Spirit Slash III but its chain window ended
         // before the forced action started, finish with Spirit Roundslash now. X/A never trigger it.
-        if (g_valor_pending && g_valor_seen_iii && g_valor_r_armed && hunter == g_valor_player
+        if (!valor_state && g_valor_pending && g_valor_seen_iii && g_valor_r_armed && hunter == g_valor_player
             && act != ACT_ROUNDSLASH && act != ACT_ROUNDSLASH + 1) {
             PlayerDoAction do_action = (PlayerDoAction)(g_text + DO_ACTION);
             do_action(hunter, ACT_ST_WEAPON, ACT_ROUNDSLASH, 0);
@@ -924,6 +990,8 @@ static void service_valor_finisher(float dt)
         }
         g_valor_pending = false;
         g_valor_seen_iii = false;
+        g_valor_src_act = 0xffffffffu;
+        g_valor_src_motion = 0xffffffffu;
         g_valor_r_armed = false;
         return;
     }
@@ -932,11 +1000,15 @@ static void service_valor_finisher(float dt)
         g_valor_seen_iii = true;
         g_valor_player = hunter;
         g_valor_time = 0.0f;
+        g_valor_src_act = act;
+        g_valor_src_motion = motion;
         forge_log(LOG_INFO, "[ls-loop] valor finisher: Spirit Slash III seen (action %u motion %x)", act, motion);
     }
     if (hunter != g_valor_player) {
         g_valor_pending = false;
         g_valor_seen_iii = false;
+        g_valor_src_act = 0xffffffffu;
+        g_valor_src_motion = 0xffffffffu;
         g_valor_r_armed = false;
         return;
     }
@@ -946,6 +1018,8 @@ static void service_valor_finisher(float dt)
     if (g_valor_time > 5.0f) {
         g_valor_pending = false;
         g_valor_seen_iii = false;
+        g_valor_src_act = 0xffffffffu;
+        g_valor_src_motion = 0xffffffffu;
         g_valor_r_armed = false;
         return;
     }
@@ -957,6 +1031,8 @@ static void service_valor_finisher(float dt)
     forge_log(LOG_INFO, "[ls-loop] valor finisher: forced Spirit Roundslash (R pressed, previous action %u)", act);
     g_valor_pending = false;
     g_valor_seen_iii = false;
+    g_valor_src_act = 0xffffffffu;
+    g_valor_src_motion = 0xffffffffu;
     g_valor_r_armed = false;
 }
 
@@ -1134,7 +1210,8 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
     // Valor always Fade Slash: physical X+A chord tap while drawn (Valor style only).
     {
         const bool chord = phys_x && phys_a;
-        if (g_cfg.valor_fade && drawn && chord && !g_fade_prev_chord && hunter_style(hunter) == STYLE_VALOR) {
+        if (g_cfg.valor_fade && drawn && chord && !g_fade_prev_chord && hunter_style(hunter) == STYLE_VALOR
+            && !hunter_valor_state(hunter)) {
             g_fade_pending = true;
             g_fade_player = hunter;
             g_fade_arm_tick = g_tick;
@@ -1150,7 +1227,8 @@ static u32 translate_gameplay_pad(u32 view, u32 native)
         if (spirit_tap && g_cfg.valor_finisher && drawn && hunter_style(hunter) == STYLE_VALOR) {
             const u32 act = hunter_action(hunter);
             const u32 motion = half(hunter + HUNTER_MOTION);
-            if (hunter_is_spirit_iii(act) || motion == MOTION_SPIRIT_III) {
+            if (!hunter_valor_state(hunter)
+                && (hunter_is_spirit_iii(act) || (motion == MOTION_SPIRIT_III && act != ACT_RECKONING && act != ACT_RECKONING_ALT))) {
                 g_valor_r_armed = true;
                 g_valor_player = hunter;
                 forge_log(LOG_INFO, "[ls-loop] valor finisher: R pressed during Spirit Slash III (action %u motion %x)", act, motion);
@@ -1354,13 +1432,45 @@ static u32 hook_art_slot_count(u32 a0, u32 style)
     return original ? original(a0, style) : 0;
 }
 
+// Hunter Art levels (optional, default off): when equipping an art, the game's helper at main+0x54A388
+// (recompiled address 0x74A388) removes every equipped art whose record shares the same family field (+0x0C),
+// so only one level of an art (e.g. Sakura Slash I/II/III) can be brought at a time. While either option is on,
+// keep different-level arts of the same family; only exact duplicate IDs are still removed.
+typedef u32 (*RemoveDuplicateArt)(u32 a0, u32 art_id);
+static void *g_orig_remove_dup;
+static bool g_dup_hooked;
+static bool multi_level_arts_enabled(void)
+{
+    return g_cfg.diff_lv_arts;
+}
+
+static u32 hook_remove_duplicate_art(u32 a0, u32 art_id)
+{
+    RemoveDuplicateArt original = (RemoveDuplicateArt)g_orig_remove_dup;
+    if (!original) return 0;
+    if (!multi_level_arts_enabled()) return original(a0, art_id);
+    const u32 id = art_id & 0xffffu;
+    const u32 hunter = local_hunter_any();
+    const u32 eq = hunter ? word(hunter + HUNTER_EQUIPMENT) : 0;
+    if (!id || !eq) return 0;
+    bool cleared = false;
+    for (u32 slot = 0; slot < 3; ++slot) {
+        if (half(eq + EQUIP_ART_SLOTS + slot * 2) != id) continue;
+        *(volatile u16 *)(eq + EQUIP_ART_SLOTS + slot * 2) = 0;
+        const u16 sp = half(eq + EQUIP_ART_SP);
+        if (sp & (1u << slot)) *(volatile u16 *)(eq + EQUIP_ART_SP) = (u16)(sp & ~(1u << slot));
+        cleared = true;
+    }
+    return cleared ? 1u : 0u;
+}
+
 EXPORT void forge_onLoad(struct PluginInfo *info)
 {
     static const char name[] = "LS Loop (Newgen Triangle & Circle)";
     if (!info) return;
     info->major = 1;
     info->minor = 5;
-    info->patch = 40;
+    info->patch = 45;
     u32 i = 0;
     for (; i < sizeof(name) && i < sizeof(info->name); ++i) info->name[i] = name[i];
     for (; i < sizeof(info->name); ++i) info->name[i] = 0;
@@ -1396,12 +1506,37 @@ EXPORT void forge_onInit(void)
     g_art_hooked = g_orig_art_slots != 0;
     forge_log(g_art_hooked ? LOG_INFO : LOG_WARN, "[ls-loop] %s",
               g_art_hooked ? "3 Hunter Art hook installed" : "3 Hunter Art hook FAILED");
+    void *dup_orig = 0;
+    struct ForgeHook dup_hook = forge_hook_create((void *)(g_text + 0x54a388), (void *)hook_remove_duplicate_art, &dup_orig);
+    g_orig_remove_dup = dup_orig ? dup_orig : dup_hook.original;
+    g_dup_hooked = g_orig_remove_dup != 0;
+    forge_log(g_dup_hooked ? LOG_INFO : LOG_WARN, "[ls-loop] %s",
+              g_dup_hooked ? "Hunter Art level hook installed" : "Hunter Art level hook FAILED");
 }
 
 EXPORT void forge_onUpdate(float dt)
 {
     settings_read_once();
     if (g_clear_arts_pending) clear_extra_hunter_arts();
+    else if (g_cfg.three_arts == 0 && (g_tick % 30u) == 0) {
+        // Keep the extra slots clear while 3 Hunter Arts is off (equip screens / loadouts can write them again).
+        const u32 h = local_hunter_any();
+        const u32 eq = h ? word(h + HUNTER_EQUIPMENT) : 0;
+        const u32 style = h ? hunter_style(h) : STYLE_UNKNOWN;
+        if (eq && style <= 5 && k_style_art_slots[style] < 3) {
+            const u32 first = (u32)k_style_art_slots[style];
+            for (u32 i = first; i < 3; ++i) {
+                const u16 v = half(eq + EQUIP_ART_SLOTS + i * 2);
+                if (v) {
+                    const u16 sp = half(eq + EQUIP_ART_SP);
+                    *(volatile u16 *)(eq + EQUIP_ART_SLOTS + i * 2) = 0;
+                    if (sp & (1u << i)) *(volatile u16 *)(eq + EQUIP_ART_SP) = (u16)(sp & ~(1u << i));
+                    forge_log(LOG_INFO, "[ls-loop] 3 Hunter Arts off: cleared extra slot %u art %u (style %u)",
+                              i + 1, (u32)v, style);
+                }
+            }
+        }
+    }
     if (g_save_pending) {
         g_save_pending = false;
         settings_write();
