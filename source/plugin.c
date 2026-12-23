@@ -29,6 +29,7 @@
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
+typedef short s16;
 typedef int s32;
 typedef _Bool bool;
 #define true 1
@@ -140,7 +141,11 @@ enum {
     HUNTER_ACTION_STATE = 0x2506,  // u16 action state (0x10 = weapon action)
     HUNTER_ACTION_NO = 0x250a,     // u16 action number (4 = Thrust, 7 = Rising Slash)
     HUNTER_ANIM_FRAME = 0x500,     // f32 animation frame
+    HUNTER_HEADING = 0xfec,      // u16 facing heading (0..65535)
+    HUNTER_TARGET = 0x14a0,      // u32 target heading (direction the hunter turns toward)
+    HUNTER_STICK_MAGNITUDE = 0x1410, // s16 left-stick movement magnitude (0..128)
     DO_ACTION = 0x2ab670,       // player "do" action function: (player, act_st, act_no, act_param) (movelog 0x4ab670)
+    STICK_WORLD_HEADING = 0x27f678, // void f(player): writes the left-stick world heading into hunter+0x14a0
     ART_SLOT_COUNT = 0x2778ac,  // u32 count(a0, style): Hunter Art slots for a style (2,3,1,1,3,1); callers pass style in r1
 };
 
@@ -158,6 +163,9 @@ enum {
     ACT_THRUST = 4,
     ACT_OVERHEAD = 6,
     ACT_RISING = 7,
+    ACT_FADE_BACK = 8,
+    ACT_FADE_SIDE_LEFT = 28,  // stick ~90 degrees left of the hunter heading (clip naming is reversed in the data)
+    ACT_FADE_SIDE_RIGHT = 29, // stick ~90 degrees right of the hunter heading
     ACT_SPIRIT_I = 16,
     ACT_SPIRIT_I_LAST = 21,
     ACT_SPIRIT_STAB = 22,
@@ -537,11 +545,15 @@ static u32 g_valor_src_motion = 0xffffffffu;
 
 // Valor always Fade Slash (optional, default off): Valor style blocks Fade Slash (X+A) until Valor state. When X+A is
 // pressed while drawn, wait a couple of frames: if the game already started a Fade Slash (action 8 back / 28 / 29 side
-// / 40 / 41), do nothing; if nothing happened (Valor pre-state), start the back Fade Slash (action 8) through "do".
+// / 40 / 41), do nothing; if nothing happened (Valor pre-state), start Fade Slash through "do" using the stick
+// direction relative to the hunter heading: back (8), left side (28) or right side (29).
 static bool g_fade_pending;
 static u32 g_fade_player;
 static u32 g_fade_arm_tick;
 static bool g_fade_prev_chord;
+static bool g_fade_anchor_active;   // keep the hunter heading/target locked while a forced Fade Slash plays
+static u32 g_fade_anchor_player;
+static u16 g_fade_anchor_heading;
 
 // Adept Reckoning to Roundslash (optional, default off): when Spirit Reckoning starts (action 67, motion 0x5BA), start
 // Spirit Roundslash (action 30) through "do" on the next update instead.
@@ -737,6 +749,7 @@ static void stop_loop(const char *why)
     g_valor_pending = false;
     g_valor_seen_iii = false;
     g_fade_pending = false;
+    g_fade_anchor_active = false;
     g_adept_pending = false;
     g_adept_evade_armed = false;
     g_adept_dividing_done = false;
@@ -832,8 +845,49 @@ static bool hunter_is_fade(u32 hunter)
     return a == 8 || a == 28 || a == 29 || a == 40 || a == 41 || a == 142 || a == 144;
 }
 
+static u16 hunter_heading(u32 hunter)
+{
+    return half(hunter + HUNTER_HEADING);
+}
+
+static u16 hunter_stick_magnitude(u32 hunter)
+{
+    const s32 m = (s32)(s16)half(hunter + HUNTER_STICK_MAGNITUDE);
+    return (m > 0 && m <= 128) ? (u16)m : 0;
+}
+
+// Camera-relative world heading of the left stick (0..65535), computed by the same game helper the
+// research mod uses. The helper overwrites hunter+0x14a0 (target heading) as scratch, so save/restore it.
+static u16 hunter_stick_world_heading(u32 hunter)
+{
+    typedef void (*ComputeStickWorldHeading)(u32 player);
+    ComputeStickWorldHeading compute = (ComputeStickWorldHeading)(g_text + STICK_WORLD_HEADING);
+    const u32 saved_target = word(hunter + HUNTER_TARGET);
+    compute(hunter);
+    const u16 heading = half(hunter + HUNTER_TARGET);
+    *(volatile u32 *)(hunter + HUNTER_TARGET) = saved_target;
+    return heading;
+}
+
+// Lock the hunter's facing heading and target for the forced Fade Slash. Without this the game's own
+// directional handling turns the hunter toward the held stick during the side Fade Slash.
+static void lock_fade_heading(u32 hunter, u16 heading)
+{
+    *(volatile u16 *)(hunter + HUNTER_HEADING) = heading;
+    *(volatile u32 *)(hunter + HUNTER_TARGET) = (u32)heading;
+}
+
 static void service_valor_fade(void)
 {
+    if (g_fade_anchor_active) {
+        const u32 h = local_hunter();
+        if (g_cfg.valor_fade && h && h == g_fade_anchor_player && is_long_sword(h) && hunter_drawn(h)
+            && hunter_style(h) == STYLE_VALOR && !hunter_valor_state(h) && hunter_is_fade(h)) {
+            lock_fade_heading(h, g_fade_anchor_heading);
+        } else {
+            g_fade_anchor_active = false;
+        }
+    }
     if (!g_fade_pending) return;
     const u32 hunter = local_hunter();
     if (!g_cfg.valor_fade || !hunter || hunter != g_fade_player || !is_long_sword(hunter) || !hunter_drawn(hunter)
@@ -842,7 +896,7 @@ static void service_valor_fade(void)
         return;
     }
     // In Valor State the game has its own Fade Slash (action 142/144) that chains into Spirit Reckoning.
-    // Forcing the normal Fade Slash (action 8) there starts the Valor spirit combo instead, which can end
+    // Forcing the normal Fade Slash there starts the Valor spirit combo instead, which can end
     // in Spirit Roundslash. Leave Valor State's Fade Slash to the game.
     if (hunter_valor_state(hunter)) {
         forge_log(LOG_INFO, "[ls-loop] valor fade slash skipped in Valor State (action %u)", hunter_action(hunter));
@@ -855,9 +909,32 @@ static void service_valor_fade(void)
     // Not fading and a couple of frames passed (Valor pre-state swallowed X+A, or the game ignored it): force it.
     // Include Overhead (6) and Rising Slash (7): Valor pre-state also refuses Fade Slash after those.
     if (act <= 7) {
+        // Choose the Fade Slash variant from the left stick relative to the hunter's heading:
+        // neutral / forward / backward = back Fade Slash (8);
+        // stick ~90 degrees left = action 28, ~90 degrees right = action 29 (same mapping as the research
+        // mod's ml_choose_fade, which was validated in-game: delta +8192..+24576 -> 28, -24576..-8192 -> 29).
+        const u16 heading = hunter_heading(hunter);
+        const u16 magnitude = hunter_stick_magnitude(hunter);
+        u16 input_heading = heading;
+        s32 delta = 0;
+        u32 fade_act = ACT_FADE_BACK;
+        if (magnitude >= 50) {
+            input_heading = hunter_stick_world_heading(hunter);
+            delta = (s32)input_heading - (s32)heading;
+            if (delta > 32767) delta -= 65536;
+            else if (delta < -32768) delta += 65536;
+            if (delta >= 8192 && delta <= 24576) fade_act = ACT_FADE_SIDE_LEFT;
+            else if (delta <= -8192 && delta >= -24576) fade_act = ACT_FADE_SIDE_RIGHT;
+        }
+        lock_fade_heading(hunter, heading);
         PlayerDoAction do_action = (PlayerDoAction)(g_text + DO_ACTION);
-        do_action(hunter, ACT_ST_WEAPON, 8, 0);
-        forge_log(LOG_INFO, "[ls-loop] valor fade slash forced (action %u)", act);
+        do_action(hunter, ACT_ST_WEAPON, fade_act, 0);
+        lock_fade_heading(hunter, heading);
+        g_fade_anchor_active = true;
+        g_fade_anchor_player = hunter;
+        g_fade_anchor_heading = heading;
+        forge_log(LOG_INFO, "[ls-loop] valor fade slash forced (action %u, prev %u, heading %u input %u delta %d mag %u)",
+                  fade_act, act, (u32)heading, (u32)input_heading, delta, (u32)magnitude);
     }
     g_fade_pending = false;
 }
@@ -1470,7 +1547,7 @@ EXPORT void forge_onLoad(struct PluginInfo *info)
     if (!info) return;
     info->major = 1;
     info->minor = 5;
-    info->patch = 45;
+    info->patch = 46;
     u32 i = 0;
     for (; i < sizeof(name) && i < sizeof(info->name); ++i) info->name[i] = name[i];
     for (; i < sizeof(info->name); ++i) info->name[i] = 0;
